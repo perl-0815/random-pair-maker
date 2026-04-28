@@ -5,25 +5,33 @@ import { FormEvent, useEffect, useMemo, useState } from "react";
 type PairResult = {
   id: string;
   title: string;
-  pairCount: number;
+  itemsPerPair: number;
   groups: string[][];
   createdAt: string;
 };
 
 type StoredState = {
   terms: string[];
-  pairCount: number;
+  itemsPerPair: number;
   latestResult: PairResult | null;
   savedResults: PairResult[];
 };
 
 const STORAGE_KEY = "random-pair-maker:v1";
-const DEFAULT_TERMS = ["企画", "調査", "設計", "実装", "検証", "発表"];
-const DEFAULT_PAIR_COUNT = 3;
+const LEGACY_PLACEHOLDER_TERMS = [
+  "企画",
+  "調査",
+  "設計",
+  "実装",
+  "検証",
+  "発表",
+];
+const DEFAULT_TERMS: string[] = [];
+const DEFAULT_ITEMS_PER_PAIR = 2;
 
 const initialState: StoredState = {
   terms: DEFAULT_TERMS,
-  pairCount: DEFAULT_PAIR_COUNT,
+  itemsPerPair: DEFAULT_ITEMS_PER_PAIR,
   latestResult: null,
   savedResults: [],
 };
@@ -43,14 +51,58 @@ function shuffle<T>(items: T[]) {
     .map(({ item }) => item);
 }
 
-function distributeTerms(terms: string[], pairCount: number) {
-  const groups = Array.from({ length: pairCount }, () => [] as string[]);
+function distributeTerms(terms: string[], itemsPerPair: number) {
+  const shuffledTerms = shuffle(terms);
+  const groups: string[][] = [];
 
-  shuffle(terms).forEach((term, index) => {
-    groups[index % pairCount].push(term);
-  });
+  for (let index = 0; index < shuffledTerms.length; index += itemsPerPair) {
+    groups.push(shuffledTerms.slice(index, index + itemsPerPair));
+  }
 
   return groups;
+}
+
+function normalizeStoredTerms(value: unknown) {
+  if (!Array.isArray(value)) return initialState.terms;
+
+  const storedTerms = value.filter(
+    (term): term is string => typeof term === "string" && term.trim() !== "",
+  );
+  const isLegacyPlaceholder =
+    storedTerms.length === LEGACY_PLACEHOLDER_TERMS.length &&
+    storedTerms.every((term, index) => term === LEGACY_PLACEHOLDER_TERMS[index]);
+
+  return isLegacyPlaceholder ? initialState.terms : storedTerms;
+}
+
+function normalizeStoredResult(value: unknown): PairResult | null {
+  if (!value || typeof value !== "object") return null;
+
+  const result = value as Partial<PairResult> & { pairCount?: number };
+  if (
+    typeof result.id !== "string" ||
+    typeof result.title !== "string" ||
+    !Array.isArray(result.groups) ||
+    typeof result.createdAt !== "string"
+  ) {
+    return null;
+  }
+
+  const groups = result.groups.filter((group): group is string[] =>
+    Array.isArray(group),
+  );
+  const itemsPerPair =
+    typeof result.itemsPerPair === "number"
+      ? Math.max(2, Math.floor(result.itemsPerPair))
+      : Math.max(DEFAULT_ITEMS_PER_PAIR, ...groups.map((group) => group.length));
+
+  return {
+    id: result.id,
+    title: result.title,
+    itemsPerPair,
+    groups,
+    createdAt: result.createdAt,
+  };
 }
 
 function formatDate(value: string) {
@@ -62,7 +114,9 @@ function formatDate(value: string) {
 
 export default function Home() {
   const [terms, setTerms] = useState(initialState.terms);
-  const [pairCount, setPairCount] = useState(initialState.pairCount);
+  const [itemsPerPair, setItemsPerPair] = useState(
+    initialState.itemsPerPair,
+  );
   const [latestResult, setLatestResult] = useState<PairResult | null>(
     initialState.latestResult,
   );
@@ -82,24 +136,30 @@ export default function Home() {
           return;
         }
 
-        const parsed = JSON.parse(raw) as Partial<StoredState>;
-        setTerms(
-          Array.isArray(parsed.terms) && parsed.terms.length > 0
-            ? parsed.terms
-            : initialState.terms,
+        const parsed = JSON.parse(raw) as Partial<StoredState> & {
+          pairCount?: number;
+        };
+        setTerms(normalizeStoredTerms(parsed.terms));
+        setItemsPerPair(
+          typeof parsed.itemsPerPair === "number"
+            ? Math.max(2, Math.floor(parsed.itemsPerPair))
+            : typeof parsed.pairCount === "number"
+              ? Math.max(2, Math.floor(parsed.pairCount))
+              : initialState.itemsPerPair,
         );
-        setPairCount(
-          typeof parsed.pairCount === "number"
-            ? Math.max(2, Math.floor(parsed.pairCount))
-            : initialState.pairCount,
+        setLatestResult(
+          normalizeStoredResult(parsed.latestResult) ?? initialState.latestResult,
         );
-        setLatestResult(parsed.latestResult ?? initialState.latestResult);
         setSavedResults(
-          Array.isArray(parsed.savedResults) ? parsed.savedResults : [],
+          Array.isArray(parsed.savedResults)
+            ? parsed.savedResults
+                .map((result) => normalizeStoredResult(result))
+                .filter((result): result is PairResult => result !== null)
+            : [],
         );
       } catch {
         setTerms(initialState.terms);
-        setPairCount(initialState.pairCount);
+        setItemsPerPair(initialState.itemsPerPair);
         setLatestResult(initialState.latestResult);
         setSavedResults(initialState.savedResults);
       } finally {
@@ -115,21 +175,21 @@ export default function Home() {
 
     const state: StoredState = {
       terms,
-      pairCount,
+      itemsPerPair,
       latestResult,
       savedResults,
     };
 
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  }, [isLoaded, latestResult, pairCount, savedResults, terms]);
+  }, [isLoaded, itemsPerPair, latestResult, savedResults, terms]);
 
   const normalizedTerms = useMemo(
     () => Array.from(new Set(terms.map((term) => term.trim()).filter(Boolean))),
     [terms],
   );
-  const canGenerate = normalizedTerms.length >= 2 && pairCount >= 2;
-  const maxPairCount = Math.max(2, normalizedTerms.length);
-  const clampedPairCount = Math.min(pairCount, maxPairCount);
+  const canGenerate = normalizedTerms.length >= 2 && itemsPerPair >= 2;
+  const maxItemsPerPair = Math.max(2, normalizedTerms.length);
+  const clampedItemsPerPair = Math.min(itemsPerPair, maxItemsPerPair);
 
   function addTerm(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -152,16 +212,16 @@ export default function Home() {
   function generatePairs() {
     if (!canGenerate) return;
 
-    const nextPairCount = Math.min(pairCount, normalizedTerms.length);
+    const nextItemsPerPair = Math.min(itemsPerPair, normalizedTerms.length);
     const result: PairResult = {
       id: createId(),
       title: `生成結果 ${savedResults.length + 1}`,
-      pairCount: nextPairCount,
-      groups: distributeTerms(normalizedTerms, nextPairCount),
+      itemsPerPair: nextItemsPerPair,
+      groups: distributeTerms(normalizedTerms, nextItemsPerPair),
       createdAt: new Date().toISOString(),
     };
 
-    setPairCount(nextPairCount);
+    setItemsPerPair(nextItemsPerPair);
     setLatestResult(result);
     setSaveTitle(result.title);
   }
@@ -185,7 +245,7 @@ export default function Home() {
 
   function clearAll() {
     setTerms([]);
-    setPairCount(DEFAULT_PAIR_COUNT);
+    setItemsPerPair(DEFAULT_ITEMS_PER_PAIR);
     setLatestResult(null);
     setSavedResults([]);
     setTermInput("");
@@ -210,8 +270,8 @@ export default function Home() {
               <p className="text-xl font-semibold">{normalizedTerms.length}</p>
             </div>
             <div className="border border-[#d7d0c2] bg-white px-3 py-2">
-              <p className="text-xs text-[#6f6a60]">ペア数</p>
-              <p className="text-xl font-semibold">{clampedPairCount}</p>
+              <p className="text-xs text-[#6f6a60]">要素/ペア</p>
+              <p className="text-xl font-semibold">{clampedItemsPerPair}</p>
             </div>
             <div className="border border-[#d7d0c2] bg-white px-3 py-2">
               <p className="text-xs text-[#6f6a60]">保存</p>
@@ -273,24 +333,26 @@ export default function Home() {
             <div className="border border-[#d7d0c2] bg-white p-4">
               <h2 className="text-lg font-semibold">生成設定</h2>
               <label className="mt-4 block text-sm font-medium text-[#4d4941]">
-                ペア数
+                1ペアの要素数
               </label>
               <div className="mt-2 flex items-center gap-3">
                 <input
                   type="range"
                   min={2}
-                  max={maxPairCount}
-                  value={clampedPairCount}
-                  onChange={(event) => setPairCount(Number(event.target.value))}
+                  max={maxItemsPerPair}
+                  value={clampedItemsPerPair}
+                  onChange={(event) =>
+                    setItemsPerPair(Number(event.target.value))
+                  }
                   className="w-full accent-[#1f5f5b]"
                 />
                 <input
                   type="number"
                   min={2}
-                  max={maxPairCount}
-                  value={clampedPairCount}
+                  max={maxItemsPerPair}
+                  value={clampedItemsPerPair}
                   onChange={(event) =>
-                    setPairCount(Math.max(2, Number(event.target.value)))
+                    setItemsPerPair(Math.max(2, Number(event.target.value)))
                   }
                   className="h-10 w-20 border border-[#c8bca8] bg-[#fffdf8] px-2 text-center outline-none focus:border-[#7b4f28]"
                 />
@@ -362,7 +424,7 @@ export default function Home() {
                 </div>
               ) : (
                 <div className="mt-4 flex min-h-64 items-center justify-center border border-dashed border-[#c8bca8] bg-[#fffdf8] p-6 text-center text-sm text-[#6f6a60]">
-                  用語とペア数を設定してランダム生成してください。
+                  用語と1ペアの要素数を設定してランダム生成してください。
                 </div>
               )}
             </div>
@@ -380,8 +442,8 @@ export default function Home() {
                         <div>
                           <h3 className="font-semibold">{result.title}</h3>
                           <p className="mt-1 text-xs text-[#6f6a60]">
-                            {formatDate(result.createdAt)} / {result.pairCount}
-                            ペア
+                            {formatDate(result.createdAt)} /{" "}
+                            {result.itemsPerPair}要素ごと
                           </p>
                         </div>
                         <button
